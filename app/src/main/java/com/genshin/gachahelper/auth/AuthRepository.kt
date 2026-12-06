@@ -65,6 +65,40 @@ class AuthRepository @Inject constructor(
     suspend fun getLtoken(): String? =
         context.authDataStore.data.first()[Keys.LTOKEN]
 
+    /**
+     * 一次性读取 luna / binding 系接口需要的三件套（ltuid、mid、两个 token）。
+     *
+     * 2026-11-20 米游社改版后，luna 签到接口对凭据的要求收紧了：
+     * 必须同时带 cookie_token + ltoken + mid，缺任意一个都返回 -100
+     * （实测：只给 cookie_token、只给 ltoken、缺 mid 全部 -100）。
+     * 而 `buildCookieString()` 是给 gacha / 便笺等接口用的全量形态，
+     * 直接拿它打 luna 也会被拒，所以这里单独取一份。
+     */
+    suspend fun getSignInCredentials(): SignInCredentials {
+        val prefs = context.authDataStore.data.first()
+        return SignInCredentials(
+            ltuid = prefs[Keys.LTUID] ?: "",
+            mid = prefs[Keys.MID] ?: "",
+            cookieToken = prefs[Keys.COOKIE_TOKEN] ?: "",
+            ltoken = prefs[Keys.LTOKEN] ?: "",
+            stoken = prefs[Keys.STOKEN] ?: ""
+        )
+    }
+
+    /**
+     * 判断当前存的 token 是否是 2026-11-20 之后签发的 v2 形态。
+     *
+     * 改版后服务端只认 `v2_` 前缀的 cookie_token / ltoken；
+     * 旧版签发的 v1 token 打 luna / binding 一律 -100。
+     * 老用户升级上来时存的就是 v1，必须重新换票。
+     */
+    suspend fun hasV2Credentials(): Boolean {
+        val prefs = context.authDataStore.data.first()
+        val ct = prefs[Keys.COOKIE_TOKEN] ?: ""
+        val lt = prefs[Keys.LTOKEN] ?: ""
+        return ct.startsWith("v2_") && lt.startsWith("v2_")
+    }
+
     suspend fun getUid(): String? =
         context.authDataStore.data.first()[Keys.UID]
 
@@ -340,4 +374,27 @@ class AuthRepository @Inject constructor(
     suspend fun logout() {
         context.authDataStore.edit { it.clear() }
     }
+}
+
+/**
+ * luna 签到 / binding 接口所需的最小凭据集合。
+ *
+ * 见 [AuthRepository.getSignInCredentials]：2026-11-20 改版后
+ * cookie_token、ltoken、mid 三者缺一不可。
+ */
+data class SignInCredentials(
+    val ltuid: String,
+    val mid: String,
+    val cookieToken: String,
+    val ltoken: String,
+    val stoken: String
+) {
+    /** 是否具备打 luna 接口的最低条件 */
+    val isComplete: Boolean
+        get() = ltuid.isNotBlank() && mid.isNotBlank() &&
+            cookieToken.isNotBlank() && ltoken.isNotBlank()
+
+    /** token 是否为 2026-11-20 之后的 v2 形态 */
+    val isV2: Boolean
+        get() = cookieToken.startsWith("v2_") && ltoken.startsWith("v2_")
 }

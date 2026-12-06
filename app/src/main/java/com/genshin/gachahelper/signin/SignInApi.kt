@@ -4,6 +4,7 @@ import com.genshin.gachahelper.auth.ApiResult
 import com.genshin.gachahelper.auth.AuthRepository
 import com.genshin.gachahelper.auth.DeviceFpService
 import com.genshin.gachahelper.auth.DsSigner
+import com.genshin.gachahelper.auth.SignInCredentials
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -40,12 +41,37 @@ class SignInApi @Inject constructor(
         /** 原神国服每日签到活动 ID */
         const val GENSHIN_ACT_ID = "e202311201442471"
 
-        /** 通用签名请求头（App 模式，与扫码登录的 stoken v1/cookie_token 匹配）
+        /**
+         * 构造 luna 签到接口专用的 Cookie。
          *
-         * 参考 starudream/miyoushe-task（社区实测可用）：
-         * - client_type=2 + Referer=app.mihoyo.com，而非 web 端 webstatic
-         * - 扫码登录获得的是 App 级 stoken，打 web 域接口会返回 -100 凭证无效
-         * - DS2 + X6 salt（版本无关）保持不变
+         * ── 2026-12 修复：签到恒 -100 ──────────────────────────────
+         * 2026-11-20 米游社改版后，luna 接口对凭据的要求比 gacha / 便笺更严：
+         *   · cookie_token、ltoken、mid 三者**缺一不可**（实测缺任一 → -100）
+         *   · 只认 `v2_` 前缀的 token，改版前签发的 v1 token 一律 -100
+         *   · 键名反而要用 v1 写法（ltuid / account_id / mid / cookie_token / ltoken），
+         *     写 `_v2` 后缀的键名会被判登录失效
+         * 实测矩阵（真实账号，2026-12-06）：
+         *   只 cookie_token         → -100
+         *   只 ltoken               → -100
+         *   cookie_token+ltoken     → -100（缺 mid）
+         *   +mid，且都是 v2 值     → retcode 0
+         *
+         * 所以这里不能用通用的 buildCookieString()（它会把 stoken、*_v2 别名、
+         * DEVICEFP 全塞进去），要单独拼这份最小集合。
+         */
+        private fun buildSignInCookie(c: SignInCredentials): String = buildString {
+            append("ltuid=").append(c.ltuid)
+            append("; account_id=").append(c.ltuid)
+            append("; mid=").append(c.mid)
+            append("; cookie_token=").append(c.cookieToken)
+            append("; ltoken=").append(c.ltoken)
+        }
+
+        /** 通用签名请求头（App 模式，client_type=2 + app.mihoyo.com + X6 salt）
+         *
+         * 2026-12-06 实测：新旧两条 luna 路径（/event/luna/info 与
+         * /event/luna/hk4e/info）配这套头都能通，签名形态不是这次失败的原因；
+         * 真正的分水岭是 Cookie 里的 token 版本与字段完整度。
          */
         private fun commonHeaders(
             cookie: String,
@@ -77,10 +103,14 @@ class SignInApi @Inject constructor(
     suspend fun getSignInfo(uid: String, region: String): ApiResult<SignInfo> =
         withContext(Dispatchers.IO) {
             try {
-                val cookie = authRepository.buildCookieString()
-                if (cookie.isBlank()) {
-                    return@withContext ApiResult.Error("未登录，缺少有效凭证", -1, "", "signInfo")
+                val creds = authRepository.getSignInCredentials()
+                if (!creds.isComplete) {
+                    return@withContext ApiResult.Error(
+                        "签到凭据不完整（缺 mid 或 token），请重新登录米游社账号",
+                        -100, "", "signInfo"
+                    )
                 }
+                val cookie = buildSignInCookie(creds)
                 val query = "act_id=$GENSHIN_ACT_ID&region=$region&uid=$uid&lang=zh-cn"
                 val url = "$API_BASE/info?$query"
 
@@ -137,10 +167,14 @@ class SignInApi @Inject constructor(
     suspend fun sign(uid: String, region: String): ApiResult<SignResult> =
         withContext(Dispatchers.IO) {
             try {
-                val cookie = authRepository.buildCookieString()
-                if (cookie.isBlank()) {
-                    return@withContext ApiResult.Error("未登录，缺少有效凭证", -1, "", "sign")
+                val creds = authRepository.getSignInCredentials()
+                if (!creds.isComplete) {
+                    return@withContext ApiResult.Error(
+                        "签到凭据不完整（缺 mid 或 token），请重新登录米游社账号",
+                        -100, "", "sign"
+                    )
                 }
+                val cookie = buildSignInCookie(creds)
 
                 // body 字符串与 DS 签名使用同一份，保证服务端校验通过
                 val bodyJson = JsonParser.parseString(

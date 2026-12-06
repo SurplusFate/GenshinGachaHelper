@@ -6,6 +6,91 @@
 
 ## [Unreleased]
 
+## [1.9.38] - 2026-12-07
+
+### 优化（设置页精简）
+- **设置页从「8 个区块全平铺」改成「日常 + 高级」两层**。此前一屏放不下，最常用的项反而要往下翻很久。
+  - 日常区（打开即见）：账号管理 → 主题设置 → 树脂提醒
+  - 高级区（一个「高级」小标题下，默认收起）：提醒自检、抗清后台、数据管理、WebDAV 备份、关于
+  - 新增 `CollapsibleSettingsSection`：默认收起、点击标题展开、带 `rememberSaveable` 记状态；收起时显示一句摘要（如「允许自启动 / 卡片加锁 / 电池无限制」），不展开也知道里面是什么。
+- **主题设置从「3 行竖排 + 每行一句说明」改成「一行三选分段按钮」**：原先光主题一项就吃掉大半屏，而主题是极低频操作。现在选中项高亮填充，说明文字只在下方显示当前所选项的一句。
+- 树脂提醒文本里对「抗清后台必做（系统设置）」的引用同步改成新标题「抗清后台」。
+
+### 说明
+- **功能一个没删**，只是分层收纳：折叠区块展开后内容与原版完全一致。
+- 数据管理里的「清除所有抽卡数据」仍保留二次确认弹窗，折叠不改变其保护逻辑。
+
+### 变更
+- 版本号：`versionCode 98 → 99`，`versionName 1.9.37 → 1.9.38`。
+
+## [1.9.36] - 2026-12-07
+
+### 修复
+- **集录祈愿（800）永远同步不到数据**（用户反馈：12-02 抽了 10 发，集录池没数据）。
+
+  根因：抽卡记录接口里集录池的 `gacha_type` 是 **500**，不是 800。实测（2026-12-06 真实账号，同一把 authkey）：
+  ```
+  gacha_type=800 → retcode 0，list 空
+  gacha_type=500 → retcode 0，返回 10 条（2026-12-02 那 10 发）
+  ```
+  同步代码一直只请求 `pool.value`（800），所以每次都是空列表，看起来像"没有数据"。
+
+  其实导入侧早就知道这个坑（`GachaDataImporter` 里把 500 归一成 800），只是同步侧漏了。
+
+- **`GachaType` 新增 `apiValue`**：绝大多数池与 `value` 相同，唯独集录祈愿是 `value=800`（入库/UIGF 标准）、`apiValue=500`（接口）。另加 `fromApiValue()` 反查。
+- **同步请求改用 `pool.apiValue`**（`GachaSyncService`），解析时也传接口池号，保证"响应缺 gacha_type 字段"时兜底正确。
+- **解析器把 500 归一成 800 再入库**（`GachaResponseParser`）：否则同步来的集录数据会以 500 落库，和导入的 800 数据分裂成两个池，统计页两份都显示不全。
+
+### 测试
+- 新增 `GachaPoolTypeTest`（7 项，全通过）：池号映射、反查、以及"响应 gacha_type=500 → 入库必须是 800"的端到端断言（含响应缺字段的兜底分支）。
+
+### 验证
+- 用真实账号 authkey 实测：`gacha_type=500` 返回 12-02 的 10 条记录（伊法 / 黑缨枪 / 神射手之誓…），`gacha_type=800` 返回空。
+- 顺带确认 `genAuthKey` 这条链路正常：`buildCookieString()` 的完整形态、`stoken+mid` 最简形态都能换到 authkey（retcode 0）。注意 `genAuthKey` 只认 stoken 形态，不认纯 v2 token——和签到接口正好相反。
+
+### 变更
+- 版本号：`versionCode 96 → 97`，`versionName 1.9.35 → 1.9.36`。
+
+## [1.9.35] - 2026-12-06
+
+### 修复
+- **24h 周期签到任务形同虚设**（两个问题叠加）：
+  1. `ExistingPeriodicWorkPolicy.REPLACE` —— `ensureScheduled()` 在「App 启动 / 回前台 / 开关变化 / 每次到点」都会被调用，每次都取消重建周期任务，**永远攒不满 24h，实际上从没跑到过**。改用 `KEEP`，已存在就保留原排程。
+  2. `NetworkType.CONNECTED` 约束 —— `dumpsys jobscheduler` 里本 uid 长期是 `Network: 105 (blocked=...)`，任务被网络约束挡着迟迟不满足条件。签到本身会处理网络失败（`AutoState.RETRY`），不需要靠约束预筛，去掉后到点即执行、失败交给退避重试。
+
+### 新增（可观测性）
+- **定时任务全链路日志**。此前 `ScheduledTaskManager` / `SignInRepository` 里一行日志都没有，跑没跑、断在哪、签到成功还是失败完全看不见——只能靠猜，和之前「靠截图反推」是同一个毛病。现在记录：
+  - `ScheduledTask/schedule`：每个时刻的 triggerAt、实际用的排程方法（setAlarmClock / setExactAndAllowWhileIdle / 降级 inexact）、canExact
+  - `ScheduledTask/run`：到点执行、签到开关状态、结果 state/msg
+  - `ScheduledTask/reschedule`：执行完重排确认
+  - `SignIn/performAutoSignIn`、`SignIn/ensureScheduled`、`SignIn/refreshV2`：签到入口、周期任务注册、v2 凭据换票结果
+- `ScheduledTaskManager.runScheduledTask` 的 `try/finally` 补了 catch：以前任务抛异常只留一个栈，看不出是哪一步断的。
+
+### 说明（对上一版结论的更正）
+- 上一版记录的「`SCHEDULE_EXACT_ALARM` 未授权导致后台跑不起来」**不成立**。实测 `dumpsys alarm` 显示本应用两个闹钟均为 `exactAllowReason=permission`、`flags=0x3`、带 `Alarm clock:` 段，`appops get` 也是 `allow`，且该包在系统 `UnRestrictedPackage` 白名单内。`dumpsys package` 里那条 `granted=false` 属于 `User 2357`（多用户分身），不是主用户。精确闹钟这条本来就没坏，无需处理。
+
+### 变更
+- 版本号：`versionCode 95 → 96`，`versionName 1.9.34 → 1.9.35`。
+
+## [1.9.34] - 2026-12-06
+
+### 修复
+- **自动签到恒报 `-100 请登录后重试`**（2026-11-20 米游社改版导致）。真机实测定位到两层原因：
+  1. **luna 接口对凭据的要求收紧了**：`cookie_token`、`ltoken`、`mid` 三者缺一不可，且只认 `v2_` 前缀的 token。改版前签发的 v1 token 打 `event/luna/*` 与 `binding/*` 一律 -100。实测矩阵（真实账号）：
+     - 只 `cookie_token` → -100；只 `ltoken` → -100；两者都有但缺 `mid` → -100
+     - 三者齐全且都是 v2 值 → retcode 0
+  2. **签到用的是通用 `buildCookieString()`**：它会把 `stoken`、`*_v2` 别名、`DEVICEFP` 全塞进去，其中 `_v2` 后缀的键名反而被判登录失效。
+- **签到专用 Cookie**（`SignInApi.buildSignInCookie`）：只带 `ltuid / account_id / mid / cookie_token / ltoken` 五个键、用 v1 键名配 v2 值。这是唯一实测能通的形态。
+- **凭据自愈**（`SignInRepository.ensureV2Credentials` / `refreshV2Credentials`）：老用户从旧版本升级上来时 DataStore 里存的还是 v1 token，签到必然失败。现在检测到非 v2 就自动用已存的 stoken 走 `ma-cn-session/app/exchange` 换一套新的 v2 `cookie_token` + `ltoken` 写回，**不需要重新扫码登录**；签到仍报 -100 时会再换一次并重试一次，才判定登录失效。
+- `AuthRepository` 新增 `getSignInCredentials()` / `hasV2Credentials()` 与 `SignInCredentials` 数据类，把「签到需要哪些字段」显式化。
+
+### 验证
+- 2026-12-06 用真实账号实测：修复后 `event/luna/hk4e/info` 返回 retcode 0（`is_sign: false` → 签到 → `is_sign: true`），`event/luna/hk4e/sign` 成功，再签返回 -5003「已签到」。
+- 顺带确认：新旧两条 luna 路径（`/event/luna/info` 与 `/event/luna/hk4e/info`）、`X6` 盐 + `client_type=2` + `app.mihoyo.com` 与 web 盐 + `client_type=5` + `act.mihoyo.com` 都能通 —— **路径和签名不是这次失败的原因**，Cookie 里的 token 版本才是。
+
+### 变更
+- 版本号：`versionCode 94 → 95`，`versionName 1.9.33 → 1.9.34`。
+
 ## [1.9.33] - 2026-11-26
 
 ### 修复

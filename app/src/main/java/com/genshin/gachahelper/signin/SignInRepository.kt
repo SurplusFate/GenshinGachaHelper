@@ -13,13 +13,13 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.genshin.gachahelper.auth.ApiResult
+import com.genshin.gachahelper.auth.AppLog
 import com.genshin.gachahelper.auth.AuthRepository
+import com.genshin.gachahelper.auth.MihoyoApiService
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -82,6 +82,7 @@ class SignInRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val authRepository: AuthRepository,
     private val signInApi: SignInApi,
+    private val mihoyoApi: MihoyoApiService,
     private val workManager: WorkManager
 ) {
     companion object {
@@ -206,21 +207,37 @@ class SignInRepository @Inject constructor(
         }
     }
 
-    /** 注册 / 刷新 24h 周期签到任务（宽松执行，不绑定固定时刻） */
+    /**
+     * 注册 24h 周期签到任务（宽松执行，不绑定固定时刻）。
+     *
+     * ── 2026-12-06 修复 ──────────────────────────────────────────
+     * 两个问题叠在一起导致这个任务长期形同虚设：
+     *  1. `ExistingPeriodicWorkPolicy.REPLACE`：每次 [ensureScheduled] 都取消重建，
+     *     而它在「App 启动 / 回前台 / 开关变化 / 每次到点」都会被调用——
+     *     周期任务被反复重置，永远攒不满 24h，实际上从没跑到过。
+     *     改用 `KEEP`：已存在就保留原排程，不重置计时。
+     *  2. `NetworkType.CONNECTED` 约束：`dumpsys jobscheduler` 里本 uid 长期是
+     *     `Network: 105 (blocked=...)`，任务被网络约束挡住迟迟不满足条件。
+     *     签到本身会处理网络失败（AutoState.RETRY），不需要靠约束预筛。
+     *     去掉约束后任务到点就执行，失败交给退避重试。
+     *
+     * 注：真正准点干活的是 [ScheduledTaskManager] 的 01:00 / 13:00 精确闹钟，
+     * 本周期任务是「兜底」，负责在闹钟被 ROM 清掉时仍能补一次。
+     */
     private fun ensureScheduled() {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
         val request = PeriodicWorkRequestBuilder<DailySignInWorker>(
             PERIODIC_INTERVAL_HOURS, TimeUnit.HOURS
         )
-            .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         workManager.enqueueUniquePeriodicWork(
             UNIQUE_WORK_NAME,
-            ExistingPeriodicWorkPolicy.REPLACE,
+            ExistingPeriodicWorkPolicy.KEEP,
             request
+        )
+        AppLog.i(
+            "SignIn", "ensureScheduled",
+            "已注册 24h 周期签到任务 unique=$UNIQUE_WORK_NAME interval=${PERIODIC_INTERVAL_HOURS}h"
         )
     }
 
@@ -264,7 +281,9 @@ class SignInRepository @Inject constructor(
      * 今日状态查询（已签到不重复请求）→ 签到 → 失败分级。
      */
     suspend fun performAutoSignIn(): AutoSignInResult {
+        AppLog.i("SignIn", "performAutoSignIn", "开始")
         if (!isEnabled()) {
+            AppLog.i("SignIn", "performAutoSignIn", "开关关闭，跳过")
             return AutoSignInResult("自动签到已关闭", AutoState.DONE)
         }
         // 1. 登录态
@@ -290,6 +309,9 @@ class SignInRepository @Inject constructor(
             cancelScheduled()
             return AutoSignInResult(bindMsg, AutoState.PAUSED)
         }
+
+        // 2.5 凭据自愈：2026-11-20 后只认 v2 token，老凭据先换一次
+        ensureV2Credentials()
 
         // 3. 查询今日状态：已签到直接结束，不重复发签到请求
         when (val info = signInApi.getSignInfo(uid, region)) {
@@ -325,7 +347,31 @@ class SignInRepository @Inject constructor(
                     else -> AutoSignInResult("签到成功（UID $uid）：${r.message}", AutoState.DONE)
                 }
             }
-            is ApiResult.Error -> classifyAutoError(result, uid)
+            is ApiResult.Error -> {
+                // -100 可能是凭据过期：换一次 v2 再重试一次，仍失败才判定失效
+                if (result.code == CODE_SESSION_INVALID && refreshV2Credentials()) {
+                    when (val retry = signInApi.sign(uid, region)) {
+                        is ApiResult.Success -> {
+                            val r = retry.data
+                            when {
+                                r.alreadySigned -> AutoSignInResult(
+                                    "今日已签到（UID $uid）", AutoState.DONE, notifyUser = false
+                                )
+                                r.isRisk -> AutoSignInResult(
+                                    "签到触发风控校验，请打开米游社 App 手动签到（UID $uid）",
+                                    AutoState.DONE
+                                )
+                                else -> AutoSignInResult(
+                                    "签到成功（UID $uid）：${r.message}", AutoState.DONE
+                                )
+                            }
+                        }
+                        is ApiResult.Error -> classifyAutoError(retry, uid)
+                    }
+                } else {
+                    classifyAutoError(result, uid)
+                }
+            }
         }
     }
 
@@ -345,6 +391,67 @@ class SignInRepository @Inject constructor(
                 "已停止自动签到，请确认账号或重新开启自动签到"
         }
         return null
+    }
+
+    /**
+     * 用已存的 stoken 重新换一套 v2 凭据（无需用户重新扫码）。
+     *
+     * 2026-11-20 米游社改版后，改版前签发的 v1 token 打 luna / binding 一律 -100。
+     * 老用户从旧版本升级上来时，DataStore 里存的还是 v1，签到必然失败；
+     * 此时不该直接甩一句「请重新登录」——只要 stoken 还在，就能走
+     * ma-cn-session/app/exchange 换到新的 v2 cookie_token / ltoken，
+     * 换完写回 DataStore，签到链路自动恢复。
+     *
+     * @return true 表示已换到并写回新的 v2 凭据
+     */
+    private suspend fun refreshV2Credentials(): Boolean {
+        val stoken = authRepository.getStoken()?.takeIf { it.isNotBlank() } ?: run {
+            AppLog.w("SignIn", "refreshV2", "缺 stoken，无法自愈")
+            return false
+        }
+        val mid = authRepository.getMid()?.takeIf { it.isNotBlank() } ?: run {
+            AppLog.w("SignIn", "refreshV2", "缺 mid，无法自愈（v2 换票必须带 mid）")
+            return false
+        }
+        val ltuid = authRepository.getLtuid()?.takeIf { it.isNotBlank() } ?: run {
+            AppLog.w("SignIn", "refreshV2", "缺 ltuid，无法自愈")
+            return false
+        }
+
+        val newCookieToken = when (
+            val r = mihoyoApi.exchangeTokenByStoken(stoken, mid, MihoyoApiService.DST_COOKIE_TOKEN)
+        ) {
+            is ApiResult.Success -> r.data
+            is ApiResult.Error -> return false
+        }
+        val newLtoken = when (
+            val r = mihoyoApi.exchangeTokenByStoken(stoken, mid, MihoyoApiService.DST_LTOKEN)
+        ) {
+            is ApiResult.Success -> r.data
+            is ApiResult.Error -> return false
+        }
+        authRepository.saveLoginCredentials(
+            stoken = stoken,
+            ltuid = ltuid,
+            mid = mid,
+            cookieToken = newCookieToken,
+            ltoken = newLtoken
+        )
+        AppLog.i(
+            "SignIn", "refreshV2",
+            "已换到 v2 凭据 ct=${newCookieToken.take(10)}... lt=${newLtoken.take(10)}..."
+        )
+        return true
+    }
+
+    /**
+     * 凭据自愈：存的不是 v2 就先换一次。
+     *
+     * 只在「当前凭据不是 v2」或「签到报 -100」时调用，正常情况零额外请求。
+     */
+    private suspend fun ensureV2Credentials(): Boolean {
+        if (authRepository.hasV2Credentials()) return true
+        return refreshV2Credentials()
     }
 
     /** 自动签到失败分级（仅自动流程使用：可暂停 / 可重试 / 普通失败） */
@@ -398,6 +505,9 @@ class SignInRepository @Inject constructor(
         if (uid.isNullOrBlank() || region.isNullOrBlank()) {
             return "缺少游戏账号信息(uid/region)，请重新登录"
         }
+        // 凭据自愈：老用户升级上来存的是 v1 token，先换 v2 再打接口
+        ensureV2Credentials()
+
         when (val info = signInApi.getSignInfo(uid, region)) {
             is ApiResult.Success -> {
                 if (info.data.isSign) {

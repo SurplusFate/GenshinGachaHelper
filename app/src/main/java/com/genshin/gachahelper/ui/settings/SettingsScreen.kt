@@ -8,8 +8,13 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
@@ -42,9 +48,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -146,11 +154,21 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
             }
         }
 
+        // ── 日常区：打开就能看到，不用翻 ──────────────────────────
         item(key = "account") { AccountSection(viewModel) }
         item(key = "theme") { ThemeSection(viewModel) }
-        item(key = "data") { DataSection(viewModel, onPickFile = pickGachaFile) }
         item(key = "reminder") {
             ReminderSection(viewModel, requestReminderPermission = requestReminderPermission)
+        }
+
+        // ── 高级区：不常改、但出问题要能查，默认收起 ────────────────
+        item(key = "advanced_header") {
+            Text(
+                text = "高级",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 8.dp)
+            )
         }
         item(key = "reminder_check") {
             ReminderDiagnosticsSection(
@@ -159,6 +177,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
             )
         }
         item(key = "keepalive") { KeepAliveSection(viewModel) }
+        item(key = "data") { DataSection(viewModel, onPickFile = pickGachaFile) }
         item(key = "webdav") { WebDavSection(viewModel) }
         item(key = "about") { AboutSection(viewModel) }
     }
@@ -258,26 +277,43 @@ private fun ThemeSection(viewModel: SettingsViewModel) {
     val themeMode by viewModel.themeMode.collectAsState()
 
     SettingsSection(title = "主题设置") {
-        Column(Modifier.selectableGroup()) {
-            ThemeModeOption(
+        // 2026-12-07 精简：原来三个选项各占一行还各带一句说明，整整占掉大半屏。
+        // 改成一行三选，说明文字只在选中项下面显示一句。
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ThemeModeChip(
                 label = "跟随系统",
-                description = "与系统夜间模式保持一致",
                 selected = themeMode == ThemeMode.FOLLOW_SYSTEM,
+                modifier = Modifier.weight(1f),
                 onClick = { viewModel.setThemeMode(ThemeMode.FOLLOW_SYSTEM) }
             )
-            ThemeModeOption(
-                label = "白天模式",
-                description = "浅色主题，不受系统设置影响",
+            ThemeModeChip(
+                label = "白天",
                 selected = themeMode == ThemeMode.LIGHT,
+                modifier = Modifier.weight(1f),
                 onClick = { viewModel.setThemeMode(ThemeMode.LIGHT) }
             )
-            ThemeModeOption(
-                label = "夜间模式",
-                description = "深色主题，更护眼",
+            ThemeModeChip(
+                label = "夜间",
                 selected = themeMode == ThemeMode.DARK,
+                modifier = Modifier.weight(1f),
                 onClick = { viewModel.setThemeMode(ThemeMode.DARK) }
             )
         }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = when (themeMode) {
+                ThemeMode.FOLLOW_SYSTEM -> "与系统夜间模式保持一致"
+                ThemeMode.LIGHT -> "浅色主题，不受系统设置影响"
+                ThemeMode.DARK -> "深色主题，更护眼"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
@@ -291,7 +327,10 @@ private fun DataSection(viewModel: SettingsViewModel, onPickFile: () -> Unit) {
     val uiState by viewModel.uiState.collectAsState()
     var showClearDataDialog by remember { mutableStateOf(false) }
 
-    SettingsSection(title = "数据管理") {
+    CollapsibleSettingsSection(
+        title = "数据管理",
+        subtitle = "导入 / 导出 / 清除抽卡记录"
+    ) {
         // 导入历史数据
         OutlinedButton(
             onClick = onPickFile,
@@ -502,10 +541,13 @@ private fun ReminderDiagnosticsSection(
     val reminderTestMessage by viewModel.reminderTestMessage.collectAsState()
     val context = LocalContext.current
 
-    SettingsSection(title = "提醒自检") {
+    CollapsibleSettingsSection(
+        title = "提醒自检",
+        subtitle = "判断「为什么没收到提醒」用"
+    ) {
         Text(
-            text = "判断「为什么没收到提醒」用。系统会在省电模式或划掉后台时清掉闹钟。" +
-                "下面逐项都正常却仍不响，多半是「被划掉后台」——请到下方「抗清后台必做（系统设置）」" +
+            text = "系统会在省电模式或划掉后台时清掉闹钟。" +
+                "下面逐项都正常却仍不响，多半是「被划掉后台」——请到下方「抗清后台」" +
                 "完成自启动 / 卡片锁 / 电池无限制三件套。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -633,7 +675,10 @@ private fun ReminderDiagnosticsSection(
 private fun KeepAliveSection(viewModel: SettingsViewModel) {
     val context = LocalContext.current
     val hideFromRecents by viewModel.hideFromRecents.collectAsState()
-    SettingsSection(title = "抗清后台必做（系统设置）") {
+    CollapsibleSettingsSection(
+        title = "抗清后台",
+        subtitle = "允许自启动 / 卡片加锁 / 电池无限制"
+    ) {
         // ① 自启动：Android 无统一设置页，只能跳应用详情页由各品牌提供入口。
         OutlinedButton(
             onClick = { openAppDetailsSettings(context) },
@@ -703,9 +748,12 @@ private fun WebDavSection(viewModel: SettingsViewModel) {
         webDavDirDraft = cfg.remoteDir
     }
 
-    SettingsSection(title = "WebDAV 备份") {
+    CollapsibleSettingsSection(
+        title = "WebDAV 备份",
+        subtitle = "把抽卡记录备份到自己的网盘"
+    ) {
         Text(
-            text = "把抽卡记录备份到自己的 WebDAV（坚果云 / Nextcloud / 群晖 / Alist 等）。" +
+            text = "支持坚果云 / Nextcloud / 群晖 / Alist 等。" +
                 "开启后，每次成功获取最新抽卡记录都会自动备份一次。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -896,6 +944,53 @@ private fun ThemeModeOption(
     }
 }
 
+/**
+ * 主题三选的分段按钮（2026-12-07 设置页精简）。
+ *
+ * 取代原先"三个 RadioButton 各占一整行 + 各带一句说明"的竖排布局：
+ * 那种排法光主题一项就吃掉大半屏，而主题是极低频操作。
+ */
+@Composable
+private fun ThemeModeChip(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val container by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        label = "themeChipContainer"
+    )
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(container)
+            .selectable(
+                selected = selected,
+                onClick = onClick,
+                role = Role.RadioButton
+            )
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = contentColor,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+        )
+    }
+}
+
 @Composable
 fun SettingsSection(
     title: String,
@@ -912,6 +1007,66 @@ fun SettingsSection(
                 modifier = Modifier.padding(bottom = 12.dp)
             )
             content()
+        }
+    }
+}
+
+/**
+ * 可折叠的设置区块（2026-12-07 设置页精简）。
+ *
+ * 设置页此前 8 个区块全部平铺，一屏放不下，日常最常用的「签到 / 主题 / 数据」
+ * 反而要往下翻很久。现在把「不常改、但出问题必须能查」的区块
+ * （提醒自检、WebDAV、抗清后台）收进折叠区，默认收起：
+ * - 首屏只留日常项，视线清楚；
+ * - 需要时点一下标题展开，功能一个没少。
+ *
+ * @param subtitle 收起时显示的摘要，让用户不用展开也知道里面是什么状态
+ * @param defaultExpanded 默认是否展开
+ */
+@Composable
+fun CollapsibleSettingsSection(
+    title: String,
+    subtitle: String? = null,
+    defaultExpanded: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    var expanded by rememberSaveable { mutableStateOf(defaultExpanded) }
+    GlassSurface(
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Text(
+                    text = if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            // 用 AnimatedVisibility 而非 if：展开/收起有过渡，不会突兀跳一下
+            AnimatedVisibility(visible = expanded) {
+                Column(modifier = Modifier.padding(top = 12.dp)) {
+                    content()
+                }
+            }
         }
     }
 }

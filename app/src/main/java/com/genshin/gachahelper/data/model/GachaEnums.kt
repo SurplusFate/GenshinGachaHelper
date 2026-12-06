@@ -11,9 +11,32 @@ enum class GachaType(val value: Int, val displayName: String) {
     NOVICE(100, "新手祈愿"),
     CHRONICLED(800, "集录祈愿");
 
+    /**
+     * 抽卡记录接口实际使用的 `gacha_type` 参数值。
+     *
+     * 绝大多数池与 [value] 相同，**唯独集录祈愿例外**：
+     * 入库 / 统计统一用 800（UIGF 标准），但 `getGachaLog` 接口只认 **500**。
+     * 实测（2026-12-06，真实账号）：
+     *   gacha_type=800 → retcode 0，list 空
+     *   gacha_type=500 → retcode 0，返回 10 条（2026-12-02 那 10 发）
+     * 所以同步请求必须用 [apiValue]，不能直接用 [value]，否则集录池永远同步不到数据。
+     */
+    val apiValue: Int
+        get() = if (this == CHRONICLED) 500 else value
+
     companion object {
         fun fromValue(value: Int): GachaType {
             return entries.firstOrNull { it.value == value } ?: STANDARD
+        }
+
+        /**
+         * 由接口返回的 `gacha_type` 反查池类型。
+         * 接口里集录池的记录自带 `gacha_type=500`，要映射回 800 才能和本地数据对齐。
+         */
+        fun fromApiValue(value: Int): GachaType {
+            return entries.firstOrNull { it.apiValue == value }
+                ?: entries.firstOrNull { it.value == value }
+                ?: STANDARD
         }
     }
 }

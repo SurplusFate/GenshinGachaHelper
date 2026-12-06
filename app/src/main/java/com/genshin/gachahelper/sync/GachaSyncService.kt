@@ -235,7 +235,9 @@ class GachaSyncService @Inject constructor(
                 uid = uid,
                 server = server,
                 page = page,
-                gachaType = pool.value,
+                // 注意用 apiValue 而不是 value：集录祈愿接口只认 500，
+                // 传 800 会返回空列表（详见 GachaType.apiValue）
+                gachaType = pool.apiValue,
                 pageSize = pageSize,
                 endId = endId
             )
@@ -248,7 +250,7 @@ class GachaSyncService @Inject constructor(
             val parseResult = responseParser.parseResponse(
                 jsonString = response.getOrThrow(),
                 accountId = accountId,
-                poolType = pool.value
+                poolType = pool.apiValue
             )
 
             when (parseResult) {

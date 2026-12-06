@@ -74,10 +74,17 @@ class GachaResponseParser @Inject constructor() {
                     // 米游社 API 用 gacha_type=301 查询时会同时返回 400 池记录，
                     // 必须按响应中的 gacha_type 分类，否则 400 池数据会被标成 301。
                     val responseGachaType = getString(itemObj, "gacha_type")
-                    val actualPoolType = if (responseGachaType.isNotBlank()) {
+                    val rawPoolType = if (responseGachaType.isNotBlank()) {
                         responseGachaType.toIntOrNull() ?: poolType
                     } else {
                         poolType
+                    }
+                    // 集录祈愿在接口里是 500，入库统一用 800（UIGF 标准），
+                    // 否则同步来的数据会和导入的数据分裂成两个池。
+                    val actualPoolType = if (rawPoolType == 500) {
+                        com.genshin.gachahelper.data.model.GachaType.CHRONICLED.value
+                    } else {
+                        rawPoolType
                     }
 
                     records.add(

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import com.genshin.gachahelper.auth.ApiResult
 import com.genshin.gachahelper.auth.AuthRepository
+import com.genshin.gachahelper.auth.AppLog
 import com.genshin.gachahelper.auth.DailyNoteService
 import com.genshin.gachahelper.reminder.ResinReminderManager
 import com.genshin.gachahelper.reminder.ResinReminderStore
@@ -71,20 +72,28 @@ class ScheduledTaskManager @Inject constructor(
         val pi = pendingIntent(hour, requestCode)
         val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             alarmManager.canScheduleExactAlarms()
-        try {
+        val method = try {
             // 优先 setAlarmClock：高存活，清后台也能到点拉起；状态栏会显示到点闹钟图标（点到即消）。
             alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, pi), pi)
-        } catch (_: SecurityException) {
+            "setAlarmClock"
+        } catch (e: SecurityException) {
             try {
                 if (canExact) {
                     alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    "setExactAndAllowWhileIdle"
                 } else {
                     alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    "setAndAllowWhileIdle"
                 }
-            } catch (_: SecurityException) {
+            } catch (e2: SecurityException) {
                 alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                "set(inexact)"
             }
         }
+        AppLog.i(
+            "ScheduledTask", "schedule",
+            "slot=${hour}:00 triggerAt=$triggerAt method=$method canExact=$canExact"
+        )
     }
 
     private fun pendingIntent(hour: Int, requestCode: Int): PendingIntent {
@@ -119,13 +128,25 @@ class ScheduledTaskManager @Inject constructor(
      * try/finally 保证即使任务抛异常，下一次排程也不会断（否则当天之后永不触发）。
      */
     suspend fun runScheduledTask(hour: Int) {
+        AppLog.i("ScheduledTask", "run", "到点执行 slot=${hour}:00")
         try {
             syncDailyNote()
-            if (signInRepository.isEnabled()) {
-                signInRepository.performAutoSignIn()
+            if (!signInRepository.isEnabled()) {
+                AppLog.i("ScheduledTask", "signin", "自动签到开关关闭，跳过")
+            } else {
+                val r = signInRepository.performAutoSignIn()
+                AppLog.i(
+                    "ScheduledTask", "signin",
+                    "结果 state=${r.state} notify=${r.notifyUser} msg=${r.message}"
+                )
             }
+        } catch (e: Exception) {
+            // 这里以前是裸的 try/finally：任务抛异常只留一个栈，看不出是哪一步断的
+            AppLog.e("ScheduledTask", "run", "执行异常 ${e.javaClass.simpleName}: ${e.message}", e)
         } finally {
+            // 无论成败都重排，否则当天之后永不触发
             scheduleAll()
+            AppLog.i("ScheduledTask", "reschedule", "已重排 01:00 / 13:00")
         }
     }
 
