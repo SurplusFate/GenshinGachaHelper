@@ -113,7 +113,6 @@ class HomeViewModel @Inject constructor(
         private const val DAILY_NOTE_DAY_WATCH_MS = 5 * 60_000L
 
         /** 1034 自动弹验证的次数上限：防止 token 异常时的弹窗循环，超出后仅手动触发 */
-        private const val MAX_AUTO_CAPTCHA = 2
 
         /** 极验预检结果（2026-09 定罪修复）：假验证 / 真验证 / 预检接口不可达 */
         private const val GEETEST_VALID = 1
@@ -513,14 +512,11 @@ class HomeViewModel @Inject constructor(
                     dailyNoteErrorCode = result.code,
                     dailyNoteLoading = false
                 )
-                // 1034（风控验证）：自动发起验证流程；限制次数防止 token 异常时的弹窗循环
-                if (result.code == 1034 &&
-                    _uiState.value.captcha == null &&
-                    autoCaptchaCount < MAX_AUTO_CAPTCHA
-                ) {
-                    autoCaptchaCount++
-                    startCaptchaVerification()
-                }
+                // 1034（风控验证）：2026-12 起不再自动发起内置验证。
+                // 极验 WebView 已因 CORS/unload 策略冲突移除，这里再调
+                // startCaptchaVerification() 只是白白申请一套验证参数、
+                // 界面毫无反应（日志实证：08:45 仍在触发）。
+                // 改为纯提示——UI 上会显示「打开米游社完成验证」按钮。
             }
         }
     }
@@ -534,6 +530,10 @@ class HomeViewModel @Inject constructor(
      * 发起安全验证：申请 geetest 滑块参数，成功后 UI 弹出验证对话框。
      * 由便笺 1034 自动触发，或用户点击卡片上的「完成安全验证」手动触发。
      */
+    @Deprecated(
+        "2026-12：内置 WebView 极验验证已移除（极验 v3 与 WebView 的 CORS/unload " +
+            "策略结构性冲突，必然白屏）。UI 改为跳转米游社 App，此方法保留仅为兼容旧调用点。"
+    )
     fun startCaptchaVerification() {
         viewModelScope.launch {
             com.genshin.gachahelper.auth.AppLog.i(

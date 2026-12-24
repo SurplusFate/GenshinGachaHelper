@@ -52,8 +52,8 @@ android {
         applicationId = "com.genshin.gachahelper"
         minSdk = 26
         targetSdk = 36
-        versionCode = 99
-        versionName = "1.9.38"
+        versionCode = 115
+        versionName = "1.9.54"
 
         // 无 androidTest 源码集，不再声明悬空的 instrumentation runner
         vectorDrawables {
@@ -145,6 +145,10 @@ dependencies {
     ksp(libs.hilt.compiler)
     implementation(libs.hilt.navigation.compose)
     implementation(libs.hilt.work)
+    // @HiltWorker 需要这个处理器生成注入模块；
+    // 缺了它 DailySignInWorker 只能靠反射构造，运行时报
+    // NoSuchMethodException: <init> [Context, WorkerParameters]
+    ksp(libs.hilt.work.compiler)
 
     // WorkManager
     implementation(libs.androidx.work.runtime.ktx)

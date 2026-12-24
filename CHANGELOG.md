@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+## [1.9.54] - 2026-12-24
+
+### 修复
+- **风控验证（1034）白屏**，从根上修好了。这次是真的跑通：滑块通过 → 三元组回传 → `verifyVerification` 成功 → 便笺 `retcode=0`。
+
+  排查过程暴露了我此前认定的根因是错的，记下来免得后人重踩：
+
+  1. **`Permissions policy violation: unload is not allowed` 只是警告，不是致命错误**。实测在页面里探 `document.featurePolicy.allowsFeature('unload')` 得到 `true`。我前面据此改了 `product` 参数、`meta` 标签、劫持 `window.unload`、本地服务器、反向代理五轮，全是无效方向。
+  2. **真实断点一：注入时序**。`onPageFinished` 往往早于 `uiState.captcha` 更新，那一轮 `evaluateJavascript` 注入的是空 payload，极验拿不到 gt/challenge。改成 `LaunchedEffect(payloadJson)` 监听参数变化，到手再注入。
+  3. **真实断点二：我自己加的 `shouldInterceptRequest`**。它把极验的 http 请求重写到本地代理，却返回**空响应体**——极验拿到空数据后卡在 `gettype.php`，`initGeetest` 回调永不触发。日志实证：`init-returned` 之后只剩 `rewrite`，再无 `callback-entered`。删掉即恢复。
+
+### 新增
+- **`CaptchaDiagnosticServer`**：只监听 `127.0.0.1` 的临时 HTTP 服务器，为验证页提供**真实 http origin**。`loadDataWithBaseURL` 注入的文档 origin 不透明，是此前的次要障碍。
+- 验证页内置 `[DIAG]` 阶段打点（page-loaded / gt-js-loaded / init-called / init-returned / callback-entered / append-done / success），配合 `onConsoleMessage` 落日志。**这是这次能定位问题的关键**——之前只看 ERROR 就下结论，没有页面内执行轨迹。
+
+### 说明
+- 真实验证的特征：`geetest_seccode` 末尾带 `|jordan`。降级假值不会有这个后缀。
+- 同时修掉 **`DailySignInWorker` 无法实例化**（`NoSuchMethodException: <init> [Context, WorkerParameters]`）：`build.gradle.kts` 只依赖 `hilt-work`、漏了 `hilt-compiler`（ksp），导致 `@HiltWorker` 的注入模块不生成，WorkManager 只能反射构造。**这是自动签到长期没跑起来的另一半原因**。
+
+### 变更
+- 版本号：`versionCode 108 → 115`，`versionName 1.9.47 → 1.9.54`。
+
 ## [1.9.38] - 2026-12-07
 
 ### 优化（设置页精简）

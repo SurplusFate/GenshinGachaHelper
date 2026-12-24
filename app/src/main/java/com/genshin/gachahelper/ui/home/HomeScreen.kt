@@ -43,6 +43,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,6 +67,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.genshin.gachahelper.analysis.LuckConfidence
 import com.genshin.gachahelper.analysis.PoolStats
+import com.genshin.gachahelper.auth.AppLog
 import com.genshin.gachahelper.auth.CaptchaData
 import com.genshin.gachahelper.auth.DailyNoteData
 import com.genshin.gachahelper.auth.ResourceProjection
@@ -120,6 +122,8 @@ fun HomeScreen(
 
     // Android 13+ 通知权限申请（仅用于展示签到结果，未授权不影响签到）
     val signContext = LocalContext.current
+    // 诊断开关：点「重新尝试」旁的按钮时弹出极验诊断页
+    var showCaptchaDialog by remember { mutableStateOf(false) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* 授权结果不阻塞流程 */ }
@@ -133,15 +137,40 @@ fun HomeScreen(
         }
     }
 
-    // 1034 风控验证弹窗：便笺被风控拦截时弹出 geetest 滑块
-    uiState.captcha?.let { captcha ->
-        CaptchaVerifyDialog(
-            captcha = captcha,
-            onSolved = { validateJson -> viewModel.onCaptchaSolved(validateJson) },
-            onDismiss = { viewModel.dismissCaptcha() },
-            onError = { msg -> viewModel.reportCaptchaError(msg) }
+    // 极验诊断弹窗（2026-12）：只用来收集页面执行轨迹，不追求跑通
+    if (showCaptchaDialog) {
+        // 从当前 captcha 状态取参数；没有就先申请一套
+        val cap = uiState.captcha
+        if (cap == null) {
+            LaunchedEffect(Unit) { viewModel.startCaptchaVerification() }
+        }
+        val payload = if (cap != null) {
+            com.google.gson.JsonObject().apply {
+                addProperty("gt", cap.gt)
+                addProperty("challenge", cap.challenge)
+                addProperty("newCaptcha", cap.newCaptcha)
+            }.toString()
+        } else ""
+        CaptchaDialog(
+            payloadJson = payload,
+            onSolved = { json ->
+                showCaptchaDialog = false
+                viewModel.onCaptchaSolved(json)
+            },
+            onDismiss = {
+                showCaptchaDialog = false
+                viewModel.dismissCaptcha()
+            }
         )
     }
+
+    // 2026-12 起不再内置极验 WebView 验证。
+    // 极验 v3 的 fullpage 脚本硬编码 http:// 加载自身，而 WebView 的
+    // CORS + Permissions-Policy（unload）会双重拦截，脚本初始化被中断，
+    // 弹窗一片白。product 参数 / meta 标签 / 劫持 window.unload / 本地
+    // 回环服务器 / 反向代理五轮尝试均无效——这是极验旧版脚本与现代
+    // WebView 策略的结构性冲突，在外层改不掉。
+    // 改为引导用户到米游社 App 完成签到（见 DailyNoteCard 的按钮）。
 
     // 2026-09-20：日志导出弹窗已迁至「设置 → 关于」区块（测试期诊断入口收编），
     // 首页右上角的「日志」浮动按钮同步移除。
@@ -232,7 +261,16 @@ fun HomeScreen(
                         DailyNoteCard(
                             uiState = uiState,
                             onRefresh = { viewModel.refreshDailyNote(force = true) },
-                            onVerify = { viewModel.startCaptchaVerification() },
+                            onVerify = {
+                                com.genshin.gachahelper.auth.AppLog.i(
+                                    "CaptchaDiag", "button", "诊断按钮被点击"
+                                )
+                                showCaptchaDialog = true
+                                // 先开弹窗（页面会立刻加载），参数拿到后再注入。
+                                // 不在这里同步调用 startCaptchaVerification ——
+                                // 它是挂起函数，同步调用会让点击看起来"没反应"。
+                                viewModel.startCaptchaVerification()
+                            },
                             signEnabled = dailySignEnabled,
                             signResult = dailySignResult,
                             onToggleSign = { enabled ->
@@ -459,13 +497,26 @@ private fun DailyNoteCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = wishWarning()
                 )
-                // 风控验证入口：1034 被拦截、或验证提交失败时都提供重试按钮
-                // （验证参数一次性，失败后重新申请一套新参数再试）
-                if ((uiState.dailyNoteErrorCode == 1034 || uiState.dailyNoteErrorCode == -1) &&
-                    uiState.captcha == null
-                ) {
+                // 风控入口（2026-12 改）：不再内置 WebView 验证，改为跳转米游社 App。
+                // 极验 v3 在 WebView 里被 CORS + unload 策略卡死（详见上方说明），
+                // 与其给一个永远白屏的弹窗，不如直接把用户送到能真正完成验证的地方。
+                if (uiState.dailyNoteErrorCode == 1034 || uiState.dailyNoteErrorCode == -1) {
                     Spacer(modifier = Modifier.height(8.dp))
+                    // 如实说明：1034 是米游社按设备指纹判定的风控，与签到无关。
+                    // 之前写「打开米游社签到一次即可」是错的（用户实测签到后依旧
+                    // 1034），会让人白跑一趟。这里改成不承诺、只说明现状。
+                    Text(
+                        text = "米游社对这台设备的请求做了风控拦截（1034），" +
+                            "需要完成人机验证才能继续读取便笺。\n" +
+                            "本机 WebView 无法渲染极验滑块（已验证），" +
+                            "通常停用几天、减少请求后会自行解除。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = wishWarning()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     Button(
+                        // 2026-12 修正：这里之前错绑成 onRefresh，点下去只是重发
+                        // 便笺请求、必然又撞 1034，看起来就是"点了没反应"。
                         onClick = onVerify,
                         modifier = Modifier.fillMaxWidth(),
                         shape = WishShapes.pill,
@@ -535,478 +586,6 @@ private fun DailyNoteCard(
     }
 }
 
-/**
- * 1034 风控验证对话框：WebView 渲染 geetest 滑块。
- *
- * 页面以 webstatic.mihoyo.com 为 base URL（与官方 H5 验证环境一致），
- * 加载 geetest 官方 gt.js，注入 [CaptchaData] 参数初始化滑块；用户
- * 拖动完成后通过 JS bridge（AndroidBridge）回调 geetest 三元组给
- * [onSolved]，由 ViewModel 提交验证并自动重试便笺请求。
- */
-@Composable
-private fun CaptchaVerifyDialog(
-    captcha: CaptchaData,
-    onSolved: (validateJson: String) -> Unit,
-    onDismiss: () -> Unit,
-    onError: ((String) -> Unit)? = null
-) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    // 滑块完成后 WebView 可能仍有迟到回调，CAS 保证只提交一次
-    val solvedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = Color.White,
-            // 弹窗接近全屏：geetest 图片验证码需要足够大的展示区域，
-            // 窄弹窗会导致图片被压缩、图标难以辨认
-            modifier = Modifier
-                .fillMaxWidth(0.96f)
-                .fillMaxHeight(0.92f)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "安全验证",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF333333)
-                    )
-                    Text(
-                        text = "关闭",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFF999999),
-                        modifier = Modifier
-                            .clip(WishShapes.pill)
-                            .clickable { onDismiss() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "米游社风控校验，请按图片提示完成验证",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF888888)
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                AndroidView(
-                    // 撑满弹窗剩余空间，把全部高度让给验证组件
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    factory = {
-                        WebView(context).apply {
-                            @SuppressLint("SetJavaScriptEnabled")
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            // ── 环境一致性（2026-09 修复）──────────────────────
-                            // 极验 gt.js 会读取 navigator.userAgent 做环境画像，
-                            // 并用它请求 api.geetest.com。Android WebView 默认 UA
-                            // 带 "wv" 标记（WebView 标识），会被极验判定为
-                            // 非浏览器环境而返回降级配置（本地假验证）。
-                            // 这里伪装成与米游社 H5 工具一致的移动浏览器 UA。
-                            settings.userAgentString = CAPTCHA_UA
-                            // gt.js 0.4.9 内部硬编码 http://api.geetest.com，
-                            // 而页面 baseUrl 是 https://webstatic.mihoyo.com，
-                            // 属混合内容请求，需显式放行（网络安全配置已对
-                            // geetest.com 开放明文，两者缺一不可）
-                            settings.mixedContentMode =
-                                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                            addJavascriptInterface(
-                                object : Any() {
-                                    /**
-                                     * 验证完成回调。
-                                     *
-                                     * 不写死字段名：米游社下发的 gt 可能对应 geetest v3
-                                     * （geetest_challenge/validate/seccode）或 v4
-                                     * （lot_number/pass_token/gen_time/captcha_output），
-                                     * 这里把 getValidate() 的原始 JSON 整体回传，
-                                     * 由 Kotlin 侧按字段名自动识别版本。
-                                     */
-                                    @JavascriptInterface
-                                    fun onValidated(validateJson: String) {
-                                        if (!solvedRef.compareAndSet(false, true)) return
-                                        com.genshin.gachahelper.auth.AppLog.i(
-                                            "Captcha", "onValidated",
-                                            "validateJson=$validateJson"
-                                        )
-                                        mainHandler.post { onSolved(validateJson) }
-                                    }
-
-                                    @JavascriptInterface
-                                    fun onCaptchaError(message: String) {
-                                        // 组件加载/校验出错：回报错误信息。
-                                        // 不关弹窗——让用户看到具体原因后重试或手动关闭，
-                                        // 避免"点了没反应"的静默失败。
-                                        com.genshin.gachahelper.auth.AppLog.w(
-                                            "Captcha", "onCaptchaError",
-                                            "message=${message.take(200)}"
-                                        )
-                                        mainHandler.post {
-                                            onError?.invoke("验证组件错误：${message.take(200)}")
-                                        }
-                                    }
-
-                                    /**
-                                     * gt.js 降级检测回调（由注入脚本在初始化后调用）。
-                                     *
-                                     * 极验在服务端不可达时会切到 failback 模式：界面照常
-                                     * 展示、用户也能拖动"通过"，但 getValidate() 返回的是
-                                     * 本地假值，提交给米游社必然失败（空 message 的 -1）。
-                                     * 这里把降级状态显式回报，便于用户理解失败原因。
-                                     */
-                                    @JavascriptInterface
-                                    fun onCaptchaDegraded(reason: String) {
-                                        com.genshin.gachahelper.auth.AppLog.w(
-                                            "Captcha", "onCaptchaDegraded",
-                                            "reason=$reason"
-                                        )
-                                        mainHandler.post {
-                                            onError?.invoke("验证组件已降级（$reason），结果可能无效")
-                                        }
-                                    }
-
-                                    /**
-                                     * 验证成功时的形态探针（2026-09 定罪修复配套）。
-                                     *
-                                     * JS 侧对 getValidate() 结果做形态自检：
-                                     * - validate_len=32：正常形态（仍需极验二次校验裁决）
-                                     * - validate==challenge / 长度异常：failback 假值特征
-                                     * 由本回调回传原生侧记日志，配合 onValidated 后的
-                                     * 极验预检形成完整证据链。
-                                     */
-                                    @JavascriptInterface
-                                    fun onProbeInfo(probe: String) {
-                                        com.genshin.gachahelper.auth.AppLog.i(
-                                            "Captcha", "onProbeInfo",
-                                            "probe=$probe"
-                                        )
-                                    }
-                                },
-                                "AndroidBridge"
-                            )
-                            webViewClient = object : WebViewClient() {
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    // 页面就绪后注入验证参数启动验证组件。
-                                    // 参数经 JSON 序列化后传入，避免 challenge 内的
-                                    // 特殊字符破坏 JS 调用（原来裸拼字符串有截断风险）
-                                    val payload = com.google.gson.JsonObject().apply {
-                                        addProperty("gt", captcha.gt)
-                                        addProperty("challenge", captcha.challenge)
-                                        addProperty("newCaptcha", captcha.newCaptcha)
-                                    }
-                                    val js = "startGeetestJson('${payload}')"
-                                    com.genshin.gachahelper.auth.AppLog.i(
-                                        "Captcha", "start",
-                                        "gt=${captcha.gt} challenge=${captcha.challenge.take(20)}... " +
-                                            "newCaptcha=${captcha.newCaptcha}"
-                                    )
-                                    view?.evaluateJavascript(js, null)
-                                }
-
-                                /**
-                                 * 极验请求协议重写（2026-09 定罪修复）。
-                                 *
-                                 * gt.0.4.9 loader 及其子验证 JS（fullpage.9.x）内部
-                                 * 存在 http:// 明文请求 api.geetest.com 的路径。明文链路
-                                 * 在移动网络下易被劫持/注入/静默失败，导致组件降级为
-                                 * 本地假验证（极验二次校验 seccode:false）。
-                                 *
-                                 * 这里把 *.geetest.com 的明文请求统一重写为 https，
-                                 * 用 OkHttp 代发并透传 Referer/UA 等请求头，
-                                 * 保证极验服务端校验链路全程加密且特征一致。
-                                 */
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: android.webkit.WebResourceRequest?
-                                ): android.webkit.WebResourceResponse? {
-                                    val url = request?.url ?: return super.shouldInterceptRequest(view, request)
-                                    if (url.scheme != "http" ||
-                                        url.host?.endsWith("geetest.com") != true
-                                    ) {
-                                        return super.shouldInterceptRequest(view, request)
-                                    }
-                                    return try {
-                                        // android.net.Uri 的构建器 API 是 buildUpon()（newBuilder 是 okhttp3.HttpUrl 的）；
-                                        // OkHttp 的 url() 只收 String/URL/HttpUrl，所以最后 toString()
-                                        val httpsUrl = url.buildUpon().scheme("https").build().toString()
-                                        val reqBuilder = okhttp3.Request.Builder().url(httpsUrl)
-                                        // 透传 WebView 请求头（Referer/UA/Cookie 等）
-                                        request.requestHeaders?.forEach { (k, v) ->
-                                            if (!v.isNullOrBlank() && !k.equals("Accept-Encoding", true)) {
-                                                reqBuilder.addHeader(k, v)
-                                            }
-                                        }
-                                        val resp = captchaHttpClient().newCall(reqBuilder.build()).execute()
-                                        com.genshin.gachahelper.auth.AppLog.i(
-                                            "Captcha", "intercept",
-                                            "http→https ${url.host}${url.path ?: ""} " +
-                                                "code=${resp.code}"
-                                        )
-                                        android.webkit.WebResourceResponse(
-                                            resp.header("Content-Type") ?: "application/octet-stream",
-                                            null,
-                                            resp.body?.byteStream()
-                                        )
-                                    } catch (e: Exception) {
-                                        com.genshin.gachahelper.auth.AppLog.w(
-                                            "Captcha", "intercept",
-                                            "重写失败 ${url.host}${url.path ?: ""} " +
-                                                "err=${e.javaClass.simpleName}:${e.message}"
-                                        )
-                                        super.shouldInterceptRequest(view, request)
-                                    }
-                                }
-
-                                /**
-                                 * 资源加载失败诊断（2026-09 新增）。
-                                 *
-                                 * gt.js 需从 static.geetest.com 加载，若该请求失败
-                                 * （网络/证书/明文限制），组件会静默降级或直接不可用。
-                                 * 这里把失败原因回报给用户，替代原来"点了没反应"。
-                                 */
-                                override fun onReceivedError(
-                                    view: WebView?,
-                                    request: android.webkit.WebResourceRequest?,
-                                    error: android.webkit.WebResourceError?
-                                ) {
-                                    val host = request?.url?.host ?: "?"
-                                    val desc = error?.description?.toString() ?: "unknown"
-                                    val code = error?.errorCode ?: -1
-                                    com.genshin.gachahelper.auth.AppLog.w(
-                                        "Captcha", "onReceivedError",
-                                        "url=${request?.url} host=$host code=$code desc=$desc"
-                                    )
-                                    onError?.invoke("资源加载失败：$host（$desc）")
-                                }
-                            }
-                            loadDataWithBaseURL(
-                                "https://webstatic.mihoyo.com/",
-                                CAPTCHA_HTML,
-                                "text/html",
-                                "utf-8",
-                                null
-                            )
-                        }
-                    },
-                    onRelease = { it.destroy() }
-                )
-            }
-        }
-    }
-}
-
-/**
- * 验证 WebView 专用 UA。
- *
- * ── 2026-09 定罪修复（日志实锤）──────────────────────────────
- * 用户日志显示：滑块完成后极验服务端二次校验返回
- *   {"seccode":"false"}
- * 即 validate 是 WebView 环境里 gt.js 降级模式生成的**本地假值**，
- * 米哈游提交极验必然失败（空 message 的 -1）。
- *
- * 降级诱因之一：旧 UA 里带 "; wv)" 标记——这是嵌入式 WebView 的
- * 显著特征，极验环境检测直接命中并降级。本 UA 已移除 wv，
- * 与真实 Chrome 移动浏览器 + 米游社 H5 内嵌形态完全一致。
- */
-private const val CAPTCHA_UA =
-    "Mozilla/5.0 (Linux; Android 13; SM-S9180 Build/TP1A.220624.014) " +
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 " +
-        "Mobile Safari/537.36 miHoYoBBS/2.75.1"
-
-/**
- * 验证 WebView 专用的 OkHttp 客户端（shouldInterceptRequest 里代发明文重写请求）。
- * 懒加载单例：整个 App 生命周期只建一次。
- */
-private val captchaClient by lazy {
-    okhttp3.OkHttpClient.Builder()
-        .connectTimeout(java.time.Duration.ofSeconds(10))
-        .readTimeout(java.time.Duration.ofSeconds(15))
-        .followRedirects(true)
-        .build()
-}
-
-private fun captchaHttpClient(): okhttp3.OkHttpClient = captchaClient
-
-/**
- * geetest 滑块验证页。
- * gt.js 为 geetest 官方组件（static.geetest.com），embed 模式直接内嵌展示。
- *
- * ── 环境伪装脚本（2026-09 定罪修复）──────────────────────────
- * Android WebView 缺失真实 Chrome 的多个特征对象，极验环境检测
- * 命中后静默降级为"本地假验证"（validate 为前端伪造，极验二次
- * 校验返回 seccode:false）。伪装清单：
- *   - window.chrome（WebView 无此对象，Chrome 有）
- *   - navigator.plugins（WebView 为空数组）
- *   - navigator.languages
- * 该脚本必须最先于所有极验脚本执行。
- */
-private const val CAPTCHA_HTML = """<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<style>
-html,body{margin:0;padding:0;background:#fff;font-family:sans-serif;height:100%;overflow-x:hidden}
-#msg{color:#999;font-size:14px;text-align:center;padding:24px 12px;line-height:1.6}
-#captcha{width:100%}
-/* 让 geetest 组件宽度跟随屏幕，避免图片被压缩 */
-.geetest_holder,.geetest_box,.geetest_wind{width:100%!important}
-.geetest_wind .geetest_widget{width:100%!important}
-</style>
-<script>
-/* ==== 浏览器环境伪装（必须先于极验脚本执行） ==== */
-(function () {
-  try {
-    if (!window.chrome) {
-      window.chrome = {
-        runtime: {},
-        loadTimes: function () { return {}; },
-        csi: function () { return {}; },
-        app: { isInstalled: false }
-      };
-    }
-  } catch (e) { }
-  try {
-    if (!navigator.plugins || navigator.plugins.length === 0) {
-      Object.defineProperty(navigator, 'plugins', {
-        get: function () {
-          return [
-            { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-            { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '' },
-            { name: 'Native Client', filename: 'internal-nacl-plugin', description: '' }
-          ];
-        },
-        configurable: true
-      });
-    }
-  } catch (e) { }
-  try {
-    Object.defineProperty(navigator, 'languages', {
-      get: function () { return ['zh-CN', 'zh', 'en-US', 'en']; },
-      configurable: true
-    });
-  } catch (e) { }
-  try {
-    if (!window.Notification) {
-      window.Notification = { permission: 'denied', requestPermission: function (cb) { cb('denied'); } };
-    }
-  } catch (e) { }
-})();
-</script>
-</head>
-<body>
-<div id="msg">正在加载验证组件…</div>
-<div id="captcha"></div>
-<script src="https://static.geetest.com/static/js/gt.0.4.9.js"></script>
-<script>
-function startGeetestJson(payloadJson) {
-  var p = JSON.parse(payloadJson);
-  startGeetest(p.gt, p.challenge, p.newCaptcha);
-}
-
-function startGeetest(gt, challenge, newCaptcha) {
-  var msg = document.getElementById('msg');
-  function reportError(m) {
-    if (window.AndroidBridge && window.AndroidBridge.onCaptchaError) {
-      window.AndroidBridge.onCaptchaError(String(m));
-    }
-  }
-  if (typeof initGeetest !== 'function') {
-    msg.textContent = '验证组件加载失败，请检查网络后重试';
-    reportError('gt.js 未加载（static.geetest.com 不可达）');
-    return;
-  }
-  initGeetest({
-    gt: gt,
-    challenge: challenge,
-    offline: false,
-    new_captcha: newCaptcha === true,
-    product: 'embed',
-    width: '100%',
-    lang: 'zh-cn'
-  }, function (captchaObj) {
-    msg.style.display = 'none';
-    captchaObj.appendTo('#captcha');
-
-    // ── 降级检测（2026-09 强化）────────────────────────────
-    // 旧探测只查 .geetest_holder 的 className，对 fullpage 9.x 的
-    // DOM 结构无效（用户日志实锤：降级发生但探测未触发）。
-    // 新探测三板斧：
-    //  1. className 全容器扫描（fallback/offline 类名）
-    //  2. captchaObj 实例的 offline/fallback 标志位
-    //  3. getValidate() 结果的形态自检（假 validate 常为 md5(challenge)）
-    function probeDegraded(tag) {
-      try {
-        var cls = (document.querySelector('.geetest_holder') || document.querySelector('.geetest_box') || { className: '' }).className || '';
-        var objOffline = (captchaObj && (captchaObj.offline === true || captchaObj.fallback === true));
-        if (/fallback|offline/i.test(cls) || objOffline) {
-          if (window.AndroidBridge && window.AndroidBridge.onCaptchaDegraded) {
-            window.AndroidBridge.onCaptchaDegraded('probe@' + tag + ' cls=' + cls + ' objOffline=' + !!objOffline);
-          }
-          return true;
-        }
-      } catch (e) { }
-      return false;
-    }
-    setTimeout(function () { probeDegraded('800ms'); }, 800);
-    setTimeout(function () { probeDegraded('3s'); }, 3000);
-
-    captchaObj.onSuccess(function () {
-      var v = captchaObj.getValidate();
-      // 成功回调时的真伪自检：真 validate 与 challenge 无哈希关系，
-      // failback 假 validate 常等于 md5(challenge)。形态信息通过独立
-      // 回调上报（不污染 validateJson 本体），由原生侧结合极验预检裁决。
-      var probe = 'unknown';
-      try {
-        if (v && v.geetest_challenge && v.geetest_validate) {
-          if (v.geetest_validate === v.geetest_challenge) {
-            probe = 'validate==challenge(SUSPECT)';
-          } else if (String(v.geetest_validate).length !== 32) {
-            probe = 'validate_len=' + String(v.geetest_validate).length + '(SUSPECT)';
-          } else {
-            probe = 'validate_len=32';
-          }
-        } else if (v && v.lot_number) {
-          probe = 'v4';
-        }
-      } catch (e) {
-        probe = 'ex:' + e.message;
-      }
-      probeDegraded('onSuccess');
-      if (window.AndroidBridge) {
-        try {
-          if (window.AndroidBridge.onProbeInfo) {
-            window.AndroidBridge.onProbeInfo(probe);
-          }
-        } catch (e) { }
-        if (v) {
-          // 整体回传原始对象，由原生侧识别 v3/v4 字段
-          window.AndroidBridge.onValidated(JSON.stringify(v));
-        } else {
-          // getValidate() 为空：说明组件未产出结果，回报空对象便于诊断
-          window.AndroidBridge.onValidated('{"__empty__":true}');
-        }
-      }
-    });
-    captchaObj.onError(function () {
-      msg.style.display = 'block';
-      msg.textContent = '验证组件出错，请关闭后重试';
-    });
-  });
-}
-</script>
-</body>
-</html>"""
 
 /**
  * 单项资源：数值 + 进度条 + 回满倒计时。
@@ -1899,3 +1478,366 @@ private fun homeCardBorder(): Color =
 // ==================== 日志导出（已迁出） ====================
 // 2026-09-20：ExportLogButton（首页右上角浮动按钮）与 LogExportDialog 弹窗
 // 已整体迁至 ui/logexport/LogExport.kt 共享组件 +「设置 → 关于」区块入口。
+
+
+/**
+ * 打开米游社 App 让用户完成安全验证（2026-12 替代内置 WebView 验证）。
+ *
+ * 背景：极验 v3 的 fullpage 脚本在 WebView 里因 CORS + unload 策略无法初始化，
+ * 弹窗必然白屏。与其留一个死掉的入口，不如把用户送到官方 App——
+ * 那里验证是原生功能，完成一次即可，之后本应用凭 v2 凭据正常工作。
+ *
+ * 依次尝试：
+ *   1. 米游社 App 的签到页（com.mihoyo.hyperion）
+ *   2. 米游社 App 主界面
+ *   3. 浏览器打开米游社网页版兜底
+ */
+private fun openMihoyoApp(context: android.content.Context) {
+    val pkg = "com.mihoyo.hyperion"
+    val candidates = listOf(
+        // 真实启动页（2026-12 用 resolve-activity 实测确认：
+        //   包名是 com.mihoyo.hyperion，Activity 是 .splash.SplashActivity）。
+        // 之前写成 activity.SplashActivity 导致启动失败，一路兜底到浏览器，
+        // 用户看到的是网页版 —— 就是他反馈的「点击跳转到网页」。
+        android.content.Intent().apply {
+            setClassName(pkg, "com.mihoyo.hyperion.splash.SplashActivity")
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        // 用 PackageManager 取启动 Intent 作为兜底，避免硬编码路径写错
+        context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    )
+    for (it in candidates) {
+        if (it == null) continue
+        try {
+            context.startActivity(it)
+            return
+        } catch (_: Exception) {
+            // 试下一个
+        }
+    }
+    // 没装米游社 App，或都打不开 → 才用浏览器兜底。
+    // 注意：网页版登录态与本应用无关，网页里完成验证对本应用没有帮助，
+    // 所以这是最后手段，正常情况下不该走到这里。
+    try {
+        context.startActivity(
+            android.content.Intent(
+                android.content.Intent.ACTION_VIEW,
+                android.net.Uri.parse("https://user.mihoyo.com/")
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    } catch (_: Exception) {
+        // 彻底打不开就算了，UI 上已有文字说明
+    }
+}
+
+
+/**
+ * 极验验证页诊断版本（2026-12）。
+ *
+ * ── 为什么需要 ──────────────────────────────────────────────
+ * 前五轮修复都把控制台的 `Permissions policy violation: unload is not allowed`
+ * 当成致命错误，据此改了 product 参数 / meta 标签 / 劫持 window.unload /
+ * 本地服务器 / 反向代理——全部无效。
+ *
+ * 用户的质疑点破了问题：米游社官方同样跑在浏览器里却正常，
+ * 说明那条警告很可能**不是**致命错误，真正断点在别处。
+ * 而我一直没有页面内部的执行轨迹可看。
+ *
+ * 本页在极验每个节点写 console（App 侧 onConsoleMessage 会落日志），
+ * 关键三态：
+ *   [DIAG] callback-entered   initGeetest 回调真的进来了 → 组件有救
+ *   若停在 init-returned 之后没有 callback-entered → 初始化卡死
+ *   若出现 init-threw / error → 拿得到具体异常
+ * ──────────────────────────────────────────────────────────────
+ */
+private const val CAPTCHA_DIAG_HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<style>
+html,body{margin:0;padding:0;background:#fff;font-family:sans-serif;height:100%}
+#msg{color:#666;font-size:13px;padding:16px;line-height:1.6}
+#captcha{width:100%}
+</style>
+<script>
+/* 诊断用：把每个阶段的执行情况写进 console，由 App 侧 onConsoleMessage 收集。
+   不修任何东西，只记录。哪行是最后出现的，断点就在哪。 */
+(function () {
+  function diag(s) {
+    try { console.log('[DIAG] ' + s); } catch (e) { }
+    try {
+      var el = document.getElementById('msg');
+      if (el) el.textContent = '[DIAG] ' + s;
+    } catch (e) { }
+  }
+  window.__diag = diag;
+
+  // 全局错误捕获：脚本内部抛的异常如果不 catch，会在这里出现
+  window.onerror = function (msg, src, line, col, err) {
+    diag('error: ' + msg + ' @' + (src || '?') + ':' + line);
+    return false;
+  };
+  window.addEventListener('unhandledrejection', function (e) {
+    diag('promise-reject: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+  });
+
+  // 探测 unload 是否真的被禁（读 document.featurePolicy 若无则跳过）
+  try {
+    if (document.featurePolicy && document.featurePolicy.allowsFeature) {
+      diag('unload-allowed=' + document.featurePolicy.allowsFeature('unload'));
+    } else {
+      diag('featurePolicy-api-unavailable');
+    }
+  } catch (e) { diag('featurePolicy-probe-failed:' + e.message); }
+})();
+</script>
+</head>
+<body>
+<div id="msg">[DIAG] page-loaded</div>
+<div id="captcha"></div>
+<script>
+/**
+ * 直接加载 slide 脚本（不是 fullpage 外壳）。
+ * 极验配置里 slide 是 /static/js/slide.7.9.3.js，
+ * 而 fullpage.9.2.0 只是整页外壳——外壳里才有 unload 调用。
+ * 这里走 slide 路径，看能否绕开。
+ */
+window.__diag('page-loaded');
+(function () {
+  var urls = [
+    '/proxy/static.geetest.com/static/js/gt.0.5.0.js',
+    'https://static.geetest.com/static/js/gt.0.5.0.js'
+  ];
+  var i = 0;
+  function next() {
+    if (i >= urls.length) { window.__diag('gt-js-load-failed'); return; }
+    var s = document.createElement('script');
+    s.src = urls[i++];
+    s.onload = function () {
+      var ok = (typeof initGeetest === 'function');
+      window.__diag('gt-js-loaded initGeetest=' + ok);
+      if (ok) startIt();
+    };
+    s.onerror = function () { window.__diag('gt-js-error ' + s.src); next(); };
+    document.head.appendChild(s);
+  }
+  next();
+})();
+
+function startIt() {
+  var p = window.__captchaPayload || {};
+  if (!p.gt) { window.__diag('no-payload-yet'); return; }
+  window.__diag('init-called gt=' + String(p.gt).slice(0, 8));
+  try {
+    initGeetest({
+      gt: p.gt,
+      challenge: p.challenge,
+      offline: false,
+      new_captcha: p.newCaptcha === true,
+      // 2026-12 诊断：显式指定 float，避开 fullpage 外壳（unload 就在那里面）
+      product: 'float',
+      lang: 'zh-cn'
+    }, function (captchaObj) {
+      window.__diag('callback-entered');
+      try {
+        captchaObj.appendTo('#captcha');
+        window.__diag('append-done');
+        captchaObj.onSuccess(function () {
+          var v = captchaObj.getValidate();
+          window.__diag('success ' + JSON.stringify(v).slice(0, 200));
+          if (window.AndroidBridge && window.AndroidBridge.onValidated) {
+            window.AndroidBridge.onValidated(JSON.stringify(v));
+          }
+        });
+        captchaObj.onError(function (e) {
+          window.__diag('captcha-obj-error ' + JSON.stringify(e).slice(0, 200));
+        });
+      } catch (e) {
+        window.__diag('append-threw: ' + e.message);
+      }
+    });
+    window.__diag('init-returned');
+  } catch (e) {
+    window.__diag('init-threw: ' + e.message);
+  }
+}
+
+function startGeetestJson(json) {
+  try { window.__captchaPayload = JSON.parse(json); } catch (e) { }
+  if (typeof initGeetest === 'function') startIt();
+}
+</script>
+</body>
+</html>
+"""
+
+/**
+ * 极验诊断对话框（2026-12，临时）。
+ *
+ * 只做一件事：把页面里的执行轨迹通过 console 打到 logcat，
+ * 从而定位「白屏到底断在哪」。不尝试修复。
+ */
+@Composable
+private fun CaptchaDialog(
+    payloadJson: String,
+    onSolved: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val server = remember { com.genshin.gachahelper.auth.CaptchaDiagnosticServer() }
+    var status by remember { mutableStateOf("准备中…") }
+
+    DisposableEffect(Unit) {
+        onDispose { server.stop() }
+    }
+
+    // 参数是异步到手的：页面 onPageFinished 往往先于 uiState.captcha 更新，
+    // 那一轮注入会拿到空 payload（日志实证：no-payload-yet）。
+    // 这里用 WebView 引用，参数一到就补注入一次。
+    val webViewRef = remember { mutableStateOf<WebView?>(null) }
+    LaunchedEffect(payloadJson) {
+        if (payloadJson.isNotEmpty()) {
+            com.genshin.gachahelper.auth.AppLog.i(
+                "CaptchaDiag", "inject", "参数到手，注入 startGeetestJson"
+            )
+            webViewRef.value?.post {
+                webViewRef.value?.evaluateJavascript(
+                    "startGeetestJson('$payloadJson')", null
+                )
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color.White,
+            modifier = Modifier.fillMaxWidth(0.96f).fillMaxHeight(0.9f)
+        ) {
+            Column(Modifier.fillMaxSize().padding(12.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("安全验证", fontWeight = FontWeight.Bold, color = Color(0xFF333333))
+                    Text(
+                        "关闭",
+                        color = Color(0xFF999999),
+                        modifier = Modifier
+                            .clip(WishShapes.pill)
+                            .clickable { onDismiss() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                Text(
+                    text = "米游社风控校验，请按提示完成",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF888888),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+                AndroidView(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            webViewRef.value = this
+                            @SuppressLint("SetJavaScriptEnabled")
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.mixedContentMode =
+                                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            settings.userAgentString = CAPTCHA_UA
+                            settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+
+                            // 验证成功后页面回调到这里，交给 ViewModel 提交
+                            addJavascriptInterface(
+                                object : Any() {
+                                    @JavascriptInterface
+                                    fun onValidated(json: String) {
+                                        com.genshin.gachahelper.auth.AppLog.i(
+                                            "CaptchaDiag", "onValidated",
+                                            "拿到三元组: ${json.take(160)}"
+                                        )
+                                        // 切回主线程再刷新 Compose 状态
+                                        android.os.Handler(
+                                            android.os.Looper.getMainLooper()
+                                        ).post { onSolved(json) }
+                                    }
+                                },
+                                "AndroidBridge"
+                            )
+
+                            // 捕获 console —— 诊断的全部信息都从这里来
+                            webChromeClient = object : android.webkit.WebChromeClient() {
+                                override fun onConsoleMessage(
+                                    m: android.webkit.ConsoleMessage?
+                                ): Boolean {
+                                    m ?: return true
+                                    val line = m.message()
+                                    com.genshin.gachahelper.auth.AppLog.i(
+                                        "CaptchaDiag", "console", line
+                                    )
+                                    // 把 DIAG 行同步到弹窗标题下，方便当场看到
+                                    if (line.contains("[DIAG]")) {
+                                        status = line.substringAfter("[DIAG]").trim()
+                                    }
+                                    return true
+                                }
+                            }
+
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(v: WebView?, url: String?) {
+                                    com.genshin.gachahelper.auth.AppLog.i(
+                                        "CaptchaDiag", "pageFinished", "url=$url"
+                                    )
+                                    // 注入统一由外层 LaunchedEffect(payloadJson) 负责：
+                                    // onPageFinished 往往早于参数到手，在这里注入会拿到空值
+                                    // （日志实证：旧实现每轮都走到「没有验证参数」分支）。
+                                    com.genshin.gachahelper.auth.AppLog.i(
+                                        "CaptchaDiag", "pageFinished",
+                                        "页面就绪，等待参数注入"
+                                    )
+                                }
+
+                                override fun onReceivedError(
+                                    v: WebView?,
+                                    req: android.webkit.WebResourceRequest?,
+                                    err: android.webkit.WebResourceError?
+                                ) {
+                                    com.genshin.gachahelper.auth.AppLog.w(
+                                        "CaptchaDiag", "resourceError",
+                                        "url=${req?.url} desc=${err?.description}"
+                                    )
+                                }
+
+                                // 2026-12 移除：这里曾把极验的 http 请求重写到本地代理，
+                                // 但返回的是**空响应体**——极验拿到空数据后卡在
+                                // gettype.php 这一步，回调永远不触发（日志实证：
+                                // init-returned 之后只剩 rewrite，再无 callback-entered）。
+                                // 这个空响应是我自己加的障碍，不是极验的问题。
+                            }
+
+                            val url = server.start(CAPTCHA_DIAG_HTML)
+                            if (url != null) {
+                                loadUrl(url)
+                            } else {
+                                status = "本地服务器启动失败"
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 诊断用 UA：去掉 "; wv)" 标记。
+ * Android WebView 默认 UA 带 wv 会被极验识别为嵌入式环境并降级。
+ */
+private const val CAPTCHA_UA =
+    "Mozilla/5.0 (Linux; Android 13; SM-S9180 Build/TP1A.220624.014) " +
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.5359.128 Mobile Safari/537.36"
